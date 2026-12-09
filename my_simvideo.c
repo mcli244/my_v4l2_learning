@@ -7,14 +7,70 @@
 #include <media/v4l2-dev.h>
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-fh.h>
+#include <linux/videodev2.h>
 
 #define DRV_NAME		"my-simvideo"
 
 static struct platform_device *sim_pdev;
 
 struct sim_dev {
+	struct device *dev;
 	struct video_device vdev;
 	struct v4l2_device v4l2_dev;
+	struct v4l2_format cur_fmt;
+	const struct v4l2_format *fmt_lists;
+	int fmt_lists_cnt;
+};
+
+static const struct v4l2_format g_sim_fmt_lists[] = {
+	{
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.fmt.pix = {
+			.pixelformat = V4L2_PIX_FMT_GREY,
+			.width = 640,
+			.height = 480,
+			.bytesperline = 640 * 1,
+			.sizeimage = 640 * 480,
+		},
+	},
+	{
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.fmt.pix = {
+			.pixelformat = V4L2_PIX_FMT_GREY,
+			.width = 320,
+			.height = 240,
+			.bytesperline = 320 * 1,
+			.sizeimage = 320 * 240,
+		},
+	},
+	{
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.fmt.pix = {
+			.pixelformat = V4L2_PIX_FMT_YUYV,
+			.width = 640,
+			.height = 480,
+			.bytesperline = 640 * 2,
+			.sizeimage = 640 * 480 * 2,
+		},
+	},
+	{
+		.type = V4L2_BUF_TYPE_VIDEO_CAPTURE,
+		.fmt.pix = {
+			.pixelformat = V4L2_PIX_FMT_RGB24,
+			.width = 640,
+			.height = 480,
+			.bytesperline = 640 * 3,
+			.sizeimage = 640 * 480 * 3,
+		},
+	},
+};
+
+/* v4l2文件操作函数 */
+static const struct v4l2_file_operations sim_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,			// v4l2框架提供的默认函数，这里做手动映射是可以灵活处理，可以自己封装函数，在调用它前后做一些自己的特殊处理
+	.release = v4l2_fh_release,		// 同上
+	.unlocked_ioctl = video_ioctl2,	// 同上，它的作用是分发来自应用层的ioctl， 对默认的ioctl可以处理并分发，比如分发调用到sim_ioctl_ops->vidioc_querycap 
 };
 
 // 应用层通过ioctl | VIDIOC_QUERYCAP 调用
@@ -33,18 +89,101 @@ static int sim_querycap(struct file *file, void *fh, struct v4l2_capability *cap
     return 0;
 }
 
-/* v4l2文件操作函数 */
-static const struct v4l2_file_operations sim_fops = {
-	.owner = THIS_MODULE,
-	.open = v4l2_fh_open,			// v4l2框架提供的默认函数，这里做手动映射是可以灵活处理，可以自己封装函数，在调用它前后做一些自己的特殊处理
-	.release = v4l2_fh_release,		// 同上
-	.unlocked_ioctl = video_ioctl2,	// 同上，它的作用是分发来自应用层的ioctl， 对默认的ioctl可以处理并分发，比如分发调用到sim_ioctl_ops->vidioc_querycap 
-};
+// 应用层通过ioctl | VIDIOC_ENUM_FMT 调用
+static int sim_enum_fmt_vid_cap(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	// 应用层会按照index索引，逐个枚举视频格式, 我们这里根据index索引，返回我们支持的视频格式。
+	// 思路：定一个全局的数组，里面存放我们支持的视频格式，然后根据index索引，返回我们支持的视频格式
+	// 看了下内核驱动里面的其他设计，大致分成两种策略
+	// 1. 支持的格式少比如1 - 3种，直接用 static的方式定义在这个枚举函数里面
+	// 2. 支持的格式多，用数组的方式定义在全局变量里面
+	struct sim_dev *sim_dev = video_drvdata(file);
+
+	dev_dbg(sim_dev->dev, "enum_fmt_vid_cap: index = %d, cnt = %d\n", f->index, sim_dev->fmt_lists_cnt);
+	if (f->index >= sim_dev->fmt_lists_cnt)
+		return -EINVAL;
+
+	f->pixelformat = sim_dev->fmt_lists[f->index].fmt.pix.pixelformat;	// 这个是最重要的
+
+	return 0;
+}
+
+static int sim_g_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct sim_dev *sim_dev = video_drvdata(file);
+
+	dev_dbg(sim_dev->dev, "g_fmt_vid_cap: pixelformat = %d\n", sim_dev->cur_fmt.fmt.pix.pixelformat);
+	memcpy(f, &sim_dev->cur_fmt, sizeof(struct v4l2_format));
+	
+	return 0;
+}
+
+/* 尝试设置格式 | 逻辑是 应用层根据枚举出来的格式，
+   设置一个格式，这个时候需要再校验下用户传下来的参数是否支持 用这个ioctl来校验 
+   如果支持，则返回0，否则返回-EINVAL
+   告诉用户：你想要的格式我能不能满足；如果不能，我能提供什么最接近的格式。
+*/
+static int sim_try_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *f)
+{
+	int index = 0;
+	struct sim_dev *sim_dev = video_drvdata(file);
+
+	dev_dbg(sim_dev->dev, "try_fmt_vid_cap: pixelformat = %d\n", f->fmt.pix.pixelformat);
+	
+	if(f->type != V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+		dev_err(sim_dev->dev, 
+			"try_fmt_vid_cap: type error f->type = %d, should be V4L2_BUF_TYPE_VIDEO_CAPTURE:%d\n", 
+			f->type, V4L2_BUF_TYPE_VIDEO_CAPTURE);
+		return -EINVAL;
+	}
+
+	// 检查格式
+	for(index = 0; index < sim_dev->fmt_lists_cnt; index++) {
+		if(f->fmt.pix.pixelformat == sim_dev->fmt_lists[index].fmt.pix.pixelformat
+			&& f->fmt.pix.width == sim_dev->fmt_lists[index].fmt.pix.width 
+			&& f->fmt.pix.height == sim_dev->fmt_lists[index].fmt.pix.height
+			&& f->fmt.pix.field == sim_dev->fmt_lists[index].fmt.pix.field) {
+			memcpy(f, &sim_dev->fmt_lists[index], sizeof(struct v4l2_format));
+			return 0;
+		}
+	}
+
+	return -EINVAL;
+}
+
+static int sim_s_fmt_vid_cap(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct sim_dev *sim_dev = video_drvdata(file);
+
+	dev_dbg(sim_dev->dev, "s_fmt_vid_cap: pixelformat = %d\n", f->fmt.pix.pixelformat);
+
+	int ret = sim_try_fmt_vid_cap(file, NULL, f);
+	if(ret < 0) {
+		return ret;
+	}
+
+	memcpy(&sim_dev->cur_fmt, f, sizeof(struct v4l2_format));
+
+	return 0;
+}	
 
 /* V4L2 ioctl 操作 */
 static const struct v4l2_ioctl_ops sim_ioctl_ops = {
     .vidioc_querycap = sim_querycap,
+	.vidioc_enum_fmt_vid_cap = sim_enum_fmt_vid_cap,
+	.vidioc_g_fmt_vid_cap = sim_g_fmt_vid_cap,
+	.vidioc_s_fmt_vid_cap = sim_s_fmt_vid_cap,
+	.vidioc_try_fmt_vid_cap = sim_try_fmt_vid_cap,
+	
 };
+
+static void sim_set_formats(struct sim_dev *sim_dev)
+{
+	sim_dev->fmt_lists = g_sim_fmt_lists;
+	sim_dev->fmt_lists_cnt = ARRAY_SIZE(g_sim_fmt_lists);
+
+	memcpy(&sim_dev->cur_fmt, &sim_dev->fmt_lists[0], sizeof(struct v4l2_format));
+}
 
 static int sim_probe(struct platform_device *pdev)
 {
@@ -79,6 +218,8 @@ static int sim_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, sim_dev);
+	video_set_drvdata(vdev, sim_dev);
+	sim_set_formats(sim_dev);
 
 	dev_info(&pdev->dev, "video device registered\n");
 	return 0;
